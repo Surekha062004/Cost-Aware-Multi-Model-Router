@@ -1,0 +1,123 @@
+
+[
+  {
+    "id": 1,
+    "type": "Classification",
+    "input": "I love this product. It works perfectly and I am very happy.",
+    "expected": "positive"
+  },
+  {
+    "id": 2,
+    "type": "Classification",
+    "input": "This service is terrible. I am disappointed.",
+    "expected": "negative"
+  },
+  {
+    "id": 3,
+    "type": "Classification",
+    "input": "The package arrived today. I have no opinion about it.",
+    "expected": "neutral"
+  },
+  {
+    "id": 4,
+    "type": "Classification",
+    "input": "The support team solved my problem quickly. Excellent service.",
+    "expected": "positive"
+  },
+  {
+    "id": 5,
+    "type": "Classification",
+    "input": "I waited for three hours and nobody helped me.",
+    "expected": "negative"
+  },
+  {
+    "id": 6,
+    "type": "Extraction",
+    "input": "My name is Rahul and my email is rahul@example.com.",
+    "expected": "Rahul"
+  },
+  {
+    "id": 7,
+    "type": "Extraction",
+    "input": "Contact Priya at priya@example.com for further details.",
+    "expected": "Priya"
+  },
+  {
+    "id": 8,
+    "type": "Extraction",
+    "input": "The employee name is Arjun. His department is Finance.",
+    "expected": "Arjun"
+  },
+  {
+    "id": 9,
+    "type": "Extraction",
+    "input": "Order number 4521 belongs to customer Sneha.",
+    "expected": "4521"
+  },
+  {
+    "id": 10,
+    "type": "Extraction",
+    "input": "The meeting is scheduled on Monday at 10 AM.",
+    "expected": "Monday"
+  },
+  {
+    "id": 11,
+    "type": "Summarisation",
+    "input": "Artificial intelligence enables computers to perform tasks that normally require human intelligence. Machine learning is a subset of AI that learns patterns from data.",
+    "expected": "artificial intelligence"
+  },
+  {
+    "id": 12,
+    "type": "Summarisation",
+    "input": "Cloud computing provides computing resources over the internet. It reduces the need to purchase physical servers and enables flexible scaling.",
+    "expected": "cloud computing"
+  },
+  {
+    "id": 13,
+    "type": "Summarisation",
+    "input": "Python is a popular programming language used in automation, data science, artificial intelligence and web development.",
+    "expected": "Python"
+  },
+  {
+    "id": 14,
+    "type": "Summarisation",
+    "input": "A database stores organized information. SQL is commonly used to query and manage relational databases.",
+    "expected": "database"
+  },
+  {
+    "id": 15,
+    "type": "Summarisation",
+    "input": "Cybersecurity protects computer systems, networks and data from unauthorized access and digital attacks.",
+    "expected": "cybersecurity"
+  },
+  {
+    "id": 16,
+    "type": "Q&A",
+    "input": "What is the capital of France?",
+    "expected": "Paris"
+  },
+  {
+    "id": 17,
+    "type": "Q&A",
+    "input": "Which programming language is commonly used for machine learning?",
+    "expected": "Python"
+  },
+  {
+    "id": 18,
+    "type": "Q&A",
+    "input": "What does CPU stand for?",
+    "expected": "Central Processing Unit"
+  },
+  {
+    "id": 19,
+    "type": "Q&A",
+    "input": "Which protocol is commonly used to transfer web pages securely?",
+    "expected": "HTTPS"
+  },
+  {
+    "id": 20,
+    "type": "Q&A",
+    "input": "What is the main purpose of a database?",
+    "expected": "store"
+  }
+]
