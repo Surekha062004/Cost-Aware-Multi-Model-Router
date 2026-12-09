@@ -1,589 +1,991 @@
 
-import streamlit as st
-import pandas as pd
-import plotly.express as px
+# ============================================================
+# COST-AWARE MULTI-MODEL ROUTER
+# Streamlit + Groq + SQLite + n8n
+# File: app.py
+# ============================================================
+
+import os
+import sqlite3
 import requests
+from datetime import datetime
 
-from router import process_task
-from database import (
-    initialize_database,
-    save_request,
-    get_history
-)
-
-from config import (
-    N8N_WEBHOOK_URL,
-    SMALL_MODEL,
-    LARGE_MODEL,
-    MODEL_PRICING
-)
+import pandas as pd
+import streamlit as st
+from groq import Groq
+from dotenv import load_dotenv
 
 
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+load_dotenv()
 
 st.set_page_config(
-    page_title="Cost-Aware AI Router",
+    page_title="Cost-Aware Multi-Model Router",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-initialize_database()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
+SMALL_MODEL = os.getenv(
+    "SMALL_MODEL",
+    "openai/gpt-oss-20b"
+)
 
-# ==========================================
-# PRICING STATUS
-# ==========================================
+LARGE_MODEL = os.getenv(
+    "LARGE_MODEL",
+    "openai/gpt-oss-120b"
+)
 
-def is_pricing_configured():
-    for tier in ["small", "large"]:
-        pricing = MODEL_PRICING.get(tier, {})
-        if (
-            pricing.get("input", 0) <= 0
-            or pricing.get("output", 0) <= 0
-        ):
-            return False
-    return True
+CONFIDENCE_THRESHOLD = float(
+    os.getenv("CONFIDENCE_THRESHOLD", "0.75")
+)
 
+N8N_WEBHOOK_URL = os.getenv(
+    "N8N_WEBHOOK_URL", ""
+)
 
-PRICING_CONFIGURED = is_pricing_configured()
+DB_PATH = "router_history.db"
 
+# Standard synchronous Groq API prices.
+# USD per 1 million tokens.
+# Update these values if Groq changes its pricing.
 
-# ==========================================
-# CUSTOM CSS
-# ==========================================
+MODEL_PRICING = {
+    "openai/gpt-oss-20b": {
+        "input": 0.075,
+        "output": 0.30
+    },
 
-st.markdown("""
-<style>
-
-.stApp {
-    background-color: #0b1120;
+    "openai/gpt-oss-120b": {
+        "input": 0.15,
+        "output": 0.60
+    }
 }
 
-[data-testid="stHeader"] {
-    background-color: #0b1120;
-}
-
-[data-testid="stSidebar"] {
-    background-color: #111c30;
-}
-
-[data-testid="stMetric"] {
-    background-color: #172238;
-    padding: 20px;
-    border-radius: 12px;
-    border: 1px solid #293750;
-}
-
-[data-testid="stMetricLabel"] {
-    color: #a8b7cc;
-}
-
-[data-testid="stMetricValue"] {
-    color: #ffffff;
-}
-
-div.stButton > button {
-    border-radius: 9px;
-    height: 45px;
-    font-weight: bold;
-    border: 1px solid #375b91;
-}
-
-div.stButton > button:hover {
-    border-color: #60a5fa;
-    color: #60a5fa;
-}
-
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-}
-
-</style>
-""", unsafe_allow_html=True)
-
-
-# ==========================================
-# HELPER FUNCTIONS
-# ==========================================
-
-def get_history_data():
-    df = get_history()
-
-    if df.empty:
-        return df
-
-    df["created_at"] = pd.to_datetime(
-        df["created_at"],
-        errors="coerce"
+if not GROQ_API_KEY:
+    st.error(
+        "GROQ_API_KEY is missing. "
+        "Please configure your .env file."
     )
+    st.stop()
+
+client = Groq(api_key=GROQ_API_KEY)
+
+
+# ============================================================
+# 2. DATABASE CONNECTION
+# ============================================================
+
+def get_connection():
+
+    return sqlite3.connect(DB_PATH)
+
+
+# ============================================================
+# 3. DATABASE INITIALIZATION AND MIGRATION
+# ============================================================
+
+def initialize_database():
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Create table if it does not exist.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS requests (
+
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            timestamp TEXT,
+
+            question TEXT,
+
+            answer TEXT,
+
+            task_type TEXT,
+
+            selected_model TEXT,
+
+            confidence REAL,
+
+            escalated INTEGER DEFAULT 0,
+
+            input_tokens INTEGER DEFAULT 0,
+
+            output_tokens INTEGER DEFAULT 0,
+
+            actual_cost REAL DEFAULT 0,
+
+            baseline_cost REAL DEFAULT 0,
+
+            estimated_savings REAL DEFAULT 0,
+
+            escalation_reason TEXT
+        )
+    """)
+
+    # Get all existing columns.
+    cursor.execute("PRAGMA table_info(requests)")
+
+    existing_columns = {
+        column[1] for column in cursor.fetchall()
+    }
+
+    # Required columns and their SQL types.
+    required_columns = {
+
+        "timestamp": "TEXT",
+
+        "question": "TEXT",
+
+        "answer": "TEXT",
+
+        "task_type": "TEXT",
+
+        "selected_model": "TEXT",
+
+        "confidence": "REAL",
+
+        "escalated": "INTEGER DEFAULT 0",
+
+        "input_tokens": "INTEGER DEFAULT 0",
+
+        "output_tokens": "INTEGER DEFAULT 0",
+
+        "actual_cost": "REAL DEFAULT 0",
+
+        "baseline_cost": "REAL DEFAULT 0",
+
+        "estimated_savings": "REAL DEFAULT 0",
+
+        "escalation_reason": "TEXT"
+    }
+
+    # Automatically add missing columns.
+    for column_name, column_type in required_columns.items():
+
+        if column_name not in existing_columns:
+
+            cursor.execute(
+                f"ALTER TABLE requests "
+                f"ADD COLUMN {column_name} {column_type}"
+            )
+
+    conn.commit()
+    conn.close()
+
+
+def save_request(data):
+
+    conn = get_connection()
+
+    conn.execute("""
+        INSERT INTO requests (
+
+            timestamp,
+            question,
+            answer,
+            task_type,
+            selected_model,
+            confidence,
+            escalated,
+            input_tokens,
+            output_tokens,
+            actual_cost,
+            baseline_cost,
+            estimated_savings,
+            escalation_reason
+
+        )
+
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+
+        data["timestamp"],
+
+        data["question"],
+
+        data["answer"],
+
+        data["task_type"],
+
+        data["selected_model"],
+
+        data["confidence"],
+
+        int(data["escalated"]),
+
+        data["input_tokens"],
+
+        data["output_tokens"],
+
+        data["actual_cost"],
+
+        data["baseline_cost"],
+
+        data["estimated_savings"],
+
+        data["escalation_reason"]
+
+    ))
+
+    conn.commit()
+    conn.close()
+
+
+def get_history():
+
+    conn = get_connection()
+
+    df = pd.read_sql_query(
+        "SELECT * FROM requests ORDER BY id DESC",
+        conn
+    )
+
+    conn.close()
+
+    # Defensive protection for older database schemas.
+    # Migration normally ensures these columns exist.
+    numeric_columns = [
+        "confidence",
+        "escalated",
+        "input_tokens",
+        "output_tokens",
+        "actual_cost",
+        "baseline_cost",
+        "estimated_savings"
+    ]
+
+    for column in numeric_columns:
+
+        if column not in df.columns:
+            df[column] = 0
+
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        ).fillna(0)
 
     return df
 
 
-def format_cost(value):
-    if not PRICING_CONFIGURED:
-        return "Not configured"
-
-    return f"${value:.6f}"
+# Run database migration before accessing history.
+initialize_database()
 
 
-def send_to_n8n(result, user_input):
+# ============================================================
+# 4. COST CALCULATOR
+# ============================================================
 
-    if not N8N_WEBHOOK_URL:
-        return "Webhook not configured"
+def calculate_api_cost(
+    model,
+    input_tokens,
+    output_tokens
+):
 
-    payload = {
-        **result,
-        "user_input": user_input
+    if model not in MODEL_PRICING:
+
+        raise ValueError(
+            f"Pricing not configured for {model}"
+        )
+
+    pricing = MODEL_PRICING[model]
+
+    input_cost = (
+        input_tokens / 1_000_000
+    ) * pricing["input"]
+
+    output_cost = (
+        output_tokens / 1_000_000
+    ) * pricing["output"]
+
+    total_cost = input_cost + output_cost
+
+    return {
+        "input_cost": input_cost,
+        "output_cost": output_cost,
+        "total_cost": total_cost
     }
 
+
+def calculate_savings(
+    actual_cost,
+    original_input_tokens,
+    final_output_tokens
+):
+
+    # Baseline: use the large model once
+    # for the original request.
+
+    baseline = calculate_api_cost(
+        LARGE_MODEL,
+        original_input_tokens,
+        final_output_tokens
+    )
+
+    baseline_cost = baseline["total_cost"]
+
+    savings = baseline_cost - actual_cost
+
+    if baseline_cost > 0:
+
+        savings_percentage = (
+            savings / baseline_cost
+        ) * 100
+
+    else:
+
+        savings_percentage = 0
+
+    return {
+        "baseline_cost": baseline_cost,
+        "actual_cost": actual_cost,
+        "savings": savings,
+        "savings_percentage": savings_percentage
+    }
+
+
+# ============================================================
+# 5. TASK CLASSIFICATION
+# ============================================================
+
+def classify_task(question):
+
+    question = question.lower()
+
+    if any(word in question for word in [
+        "translate",
+        "translation",
+        "convert language"
+    ]):
+
+        return "Translation"
+
+    elif any(word in question for word in [
+        "extract",
+        "extraction",
+        "identify entities"
+    ]):
+
+        return "Extraction"
+
+    elif any(word in question for word in [
+        "summarize",
+        "summary",
+        "shorten"
+    ]):
+
+        return "Summarization"
+
+    elif any(word in question for word in [
+        "code",
+        "debug",
+        "program",
+        "algorithm",
+        "system design"
+    ]):
+
+        return "Coding / Complex"
+
+    elif any(word in question for word in [
+        "compare",
+        "analyze",
+        "reason",
+        "evaluate",
+        "in detail"
+    ]):
+
+        return "Complex Q&A"
+
+    else:
+
+        return "General Q&A"
+
+
+# ============================================================
+# 6. CONFIDENCE CHECKER
+# ============================================================
+
+def calculate_confidence(question, answer):
+
+    """
+    Simple heuristic confidence score.
+
+    This is NOT a verified probability of correctness.
+    """
+
+    confidence = 0.95
+
+    question = question.lower()
+    answer = answer.lower()
+
+    complex_terms = [
+
+        "architecture",
+        "debug",
+        "algorithm",
+        "compare",
+        "analyze",
+        "in detail",
+        "system design",
+        "complex"
+    ]
+
+    for term in complex_terms:
+
+        if term in question:
+
+            confidence -= 0.06
+
+    if len(question.split()) > 100:
+
+        confidence -= 0.15
+
+    if len(answer.strip()) < 30:
+
+        confidence -= 0.20
+
+    uncertainty_terms = [
+
+        "i am not sure",
+        "i cannot determine",
+        "i don't know",
+        "insufficient information"
+    ]
+
+    if any(
+        term in answer
+        for term in uncertainty_terms
+    ):
+
+        confidence -= 0.25
+
+    return max(
+        0.0,
+        min(0.99, confidence)
+    )
+
+
+# ============================================================
+# 7. GROQ API FUNCTION
+# ============================================================
+
+def call_groq_model(question, model):
+
+    response = client.chat.completions.create(
+
+        model=model,
+
+        messages=[
+
+            {
+                "role": "system",
+
+                "content": (
+                    "You are a helpful AI assistant. "
+                    "Give accurate, clear and relevant answers."
+                )
+            },
+
+            {
+                "role": "user",
+
+                "content": question
+            }
+
+        ],
+
+        temperature=0.3
+    )
+
+    answer = (
+        response.choices[0].message.content or ""
+    )
+
+    usage = response.usage
+
+    if usage is None:
+
+        raise RuntimeError(
+            "Groq did not return token usage."
+        )
+
+    return {
+
+        "answer": answer,
+
+        "model": model,
+
+        "input_tokens": usage.prompt_tokens,
+
+        "output_tokens": usage.completion_tokens,
+
+        "total_tokens": usage.total_tokens
+
+    }
+
+
+# ============================================================
+# 8. ROUTING ENGINE
+# ============================================================
+
+def process_request(question):
+
+    api_calls = []
+
+    # STEP 1: Call the small model.
+    small_result = call_groq_model(
+        question,
+        SMALL_MODEL
+    )
+
+    api_calls.append(small_result)
+
+    # STEP 2: Check confidence.
+    confidence = calculate_confidence(
+        question,
+        small_result["answer"]
+    )
+
+    escalated = False
+
+    escalation_reason = "Not required"
+
+    final_result = small_result
+
+    # STEP 3: Escalation condition.
+    if (
+
+        confidence < CONFIDENCE_THRESHOLD
+
+        or not small_result["answer"].strip()
+
+    ):
+
+        escalated = True
+
+        if not small_result["answer"].strip():
+
+            escalation_reason = "Empty response"
+
+        else:
+
+            escalation_reason = (
+                "Confidence below threshold"
+            )
+
+        # STEP 4: Call large model.
+        large_result = call_groq_model(
+            question,
+            LARGE_MODEL
+        )
+
+        api_calls.append(large_result)
+
+        final_result = large_result
+
+        confidence = calculate_confidence(
+            question,
+            large_result["answer"]
+        )
+
+    # STEP 5: Calculate cost of ALL API calls.
+    actual_cost = 0.0
+
+    for call in api_calls:
+
+        cost = calculate_api_cost(
+
+            call["model"],
+
+            call["input_tokens"],
+
+            call["output_tokens"]
+
+        )
+
+        actual_cost += cost["total_cost"]
+
+    # STEP 6: Token usage.
+    # First call input = original request.
+    original_input_tokens = (
+        small_result["input_tokens"]
+    )
+
+    # Final call output = delivered answer.
+    final_output_tokens = (
+        final_result["output_tokens"]
+    )
+
+    total_input_tokens = sum(
+        call["input_tokens"]
+        for call in api_calls
+    )
+
+    total_output_tokens = sum(
+        call["output_tokens"]
+        for call in api_calls
+    )
+
+    # STEP 7: Calculate estimated savings.
+    savings_data = calculate_savings(
+
+        actual_cost,
+
+        original_input_tokens,
+
+        final_output_tokens
+
+    )
+
+    # STEP 8: Return final result.
+    return {
+
+        "question": question,
+
+        "answer": final_result["answer"],
+
+        "task_type": classify_task(question),
+
+        "selected_model": final_result["model"],
+
+        "confidence": confidence,
+
+        "escalated": escalated,
+
+        "escalation_reason": escalation_reason,
+
+        "input_tokens": total_input_tokens,
+
+        "output_tokens": total_output_tokens,
+
+        "actual_cost": actual_cost,
+
+        "baseline_cost": savings_data["baseline_cost"],
+
+        "estimated_savings": savings_data["savings"],
+
+        "savings_percentage": savings_data[
+            "savings_percentage"
+        ],
+
+        "api_calls": api_calls,
+
+        "timestamp": datetime.now().strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+
+    }
+
+
+# ============================================================
+# 9. N8N WEBHOOK INTEGRATION
+# ============================================================
+
+def send_to_n8n(data):
+
+    if not N8N_WEBHOOK_URL:
+
+        return (
+            False,
+            "n8n webhook is not configured."
+        )
+
     try:
+
         response = requests.post(
+
             N8N_WEBHOOK_URL,
-            json=payload,
+
+            json={
+
+                "event": "router_request_completed",
+
+                "question": data["question"],
+
+                "answer": data["answer"],
+
+                "model": data["selected_model"],
+
+                "confidence": data["confidence"],
+
+                "escalated": data["escalated"],
+
+                "actual_cost": data["actual_cost"],
+
+                "estimated_savings": data[
+                    "estimated_savings"
+                ],
+
+                "input_tokens": data["input_tokens"],
+
+                "output_tokens": data["output_tokens"],
+
+                "timestamp": data["timestamp"]
+
+            },
+
             timeout=10
+
         )
 
         response.raise_for_status()
 
-        return "Success"
+        return (
+            True,
+            "n8n workflow triggered successfully."
+        )
 
     except requests.RequestException as error:
-        return f"Failed: {error}"
+
+        return (
+            False,
+            f"n8n error: {error}"
+        )
 
 
-# ==========================================
-# SIDEBAR
-# ==========================================
+# ============================================================
+# 10. SESSION STATE
+# ============================================================
 
-st.sidebar.markdown(
-    """
-    <h1 style="color:#60a5fa;">⚡ AI ROUTER</h1>
-    <p style="color:#94a3b8;">
-    Intelligent Multi-Model Routing System
-    </p>
-    """,
-    unsafe_allow_html=True
-)
+if "latest_result" not in st.session_state:
 
-st.sidebar.divider()
+    st.session_state.latest_result = None
 
-page = st.sidebar.radio(
-    "NAVIGATION",
-    [
-        "Overview",
-        "AI Playground",
-        "Cost Analytics",
-        "Request History",
-        "Architecture"
-    ]
-)
+if "n8n_status" not in st.session_state:
 
-st.sidebar.divider()
-
-st.sidebar.subheader("Configured Models")
-
-st.sidebar.success(
-    f"PRIMARY: {SMALL_MODEL}"
-)
-
-st.sidebar.info(
-    f"ESCALATION: {LARGE_MODEL}"
-)
-
-st.sidebar.divider()
-
-st.sidebar.caption("Project: Cost-Aware Multi-Model Router")
-st.sidebar.caption("Provider: Groq API")
-
-if PRICING_CONFIGURED:
-    st.sidebar.success("Pricing configured")
-else:
-    st.sidebar.warning("Pricing needs configuration")
+    st.session_state.n8n_status = None
 
 
-# ==========================================
-# OVERVIEW DASHBOARD
-# ==========================================
+# ============================================================
+# 11. SIDEBAR NAVIGATION
+# ============================================================
+
+with st.sidebar:
+
+    st.title("⚡ COST ROUTER")
+
+    st.caption(
+        "Intelligent Multi-Model Routing"
+    )
+
+    page = st.radio(
+
+        "NAVIGATION",
+
+        [
+
+            "Overview",
+
+            "AI Playground",
+
+            "Cost Analytics",
+
+            "Request History",
+
+            "Architecture"
+
+        ]
+
+    )
+
+    st.divider()
+
+    st.subheader("Configured Models")
+
+    st.success(
+        f"PRIMARY: {SMALL_MODEL}"
+    )
+
+    st.info(
+        f"ESCALATION: {LARGE_MODEL}"
+    )
+
+    st.divider()
+
+    st.caption(
+        f"Confidence threshold: "
+        f"{CONFIDENCE_THRESHOLD * 100:.0f}%"
+    )
+
+    st.divider()
+
+    st.caption(
+        "Project: Cost-Aware Multi-Model Router"
+    )
+
+
+# ============================================================
+# 12. OVERVIEW PAGE
+# ============================================================
 
 if page == "Overview":
 
-    st.title("⚡ Cost-Aware AI Router")
+    st.title(
+        "Cost-Aware Multi-Model Router"
+    )
 
     st.caption(
         "Route every request to the cheapest model "
-        "that can actually handle it."
+        "that can handle it."
     )
 
-    df = get_history_data()
+    history = get_history()
 
-    total_requests = len(df)
+    total_requests = len(history)
 
-    total_escalations = (
-        int(df["escalated"].sum())
-        if total_requests else 0
+    total_cost = history["actual_cost"].sum()
+
+    total_savings = history[
+        "estimated_savings"
+    ].sum()
+
+    escalations = int(
+        history["escalated"].sum()
     )
 
-    escalation_rate = (
-        total_escalations / total_requests * 100
-        if total_requests else 0
+    small_requests = (
+        total_requests - escalations
     )
 
-    small_model_requests = (
-        int(
-            df["model_used"].eq(SMALL_MODEL).sum()
-        )
-        if total_requests else 0
+    average_cost = (
+        total_cost / total_requests
+        if total_requests > 0 else 0
     )
 
-    large_model_requests = (
-        int(
-            df["model_used"].eq(LARGE_MODEL).sum()
-        )
-        if total_requests else 0
-    )
+    col1, col2, col3 = st.columns(3)
 
-    total_cost = (
-        df["actual_cost"].sum()
-        if total_requests else 0
-    )
-
-    total_savings = (
-        df["savings"].sum()
-        if total_requests else 0
-    )
-
-    # TOP METRICS
-
-    c1, c2, c3, c4 = st.columns(4)
-
-    c1.metric(
+    col1.metric(
         "Total Requests",
         total_requests
     )
 
-    c2.metric(
-        "Escalated Requests",
-        total_escalations
-    )
-
-    c3.metric(
-        "Escalation Rate",
-        f"{escalation_rate:.1f}%"
-    )
-
-    c4.metric(
-        "Small Model Requests",
-        small_model_requests
-    )
-
-    st.divider()
-
-    c5, c6, c7 = st.columns(3)
-
-    c5.metric(
-        "Large Model Requests",
-        large_model_requests
-    )
-
-    c6.metric(
+    col2.metric(
         "Total API Cost",
-        format_cost(total_cost)
+        f"${total_cost:.8f}"
     )
 
-    c7.metric(
-        "Estimated Savings",
-        format_cost(total_savings)
+    col3.metric(
+        "Total Estimated Savings",
+        f"${total_savings:.8f}"
     )
 
-    if not PRICING_CONFIGURED:
-        st.warning(
-            "API pricing is currently using placeholder values. "
-            "Cost and savings figures are not yet meaningful. "
-            "Configure verified Groq pricing in config.py."
-        )
+    col4, col5, col6 = st.columns(3)
+
+    col4.metric(
+        "Small Model Requests",
+        small_requests
+    )
+
+    col5.metric(
+        "Escalated Requests",
+        escalations
+    )
+
+    col6.metric(
+        "Average Cost / Request",
+        f"${average_cost:.8f}"
+    )
 
     st.divider()
 
-    left, right = st.columns(2)
+    st.subheader(
+        "Configured Models"
+    )
 
-    # MODEL USAGE CHART
+    st.write(
+        "Primary Model:",
+        SMALL_MODEL
+    )
 
-    with left:
+    st.write(
+        "Escalation Model:",
+        LARGE_MODEL
+    )
 
-        st.subheader("Model Usage Distribution")
+    st.subheader(
+        "Recent Requests"
+    )
 
-        if total_requests:
-
-            model_counts = (
-                df["model_used"]
-                .value_counts()
-                .reset_index()
-            )
-
-            model_counts.columns = [
-                "Model",
-                "Requests"
-            ]
-
-            fig = px.pie(
-                model_counts,
-                names="Model",
-                values="Requests",
-                hole=0.55,
-                template="plotly_dark"
-            )
-
-            fig.update_layout(
-                paper_bgcolor="#0b1120",
-                plot_bgcolor="#0b1120"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
-
-        else:
-            st.info(
-                "No model usage data available. "
-                "Submit a request in AI Playground."
-            )
-
-    # ESCALATION CHART
-
-    with right:
-
-        st.subheader("Routing Distribution")
-
-        if total_requests:
-
-            routing_data = pd.DataFrame({
-                "Routing Type": [
-                    "Normal Requests",
-                    "Escalated Requests"
-                ],
-                "Requests": [
-                    total_requests - total_escalations,
-                    total_escalations
-                ]
-            })
-
-            fig = px.bar(
-                routing_data,
-                x="Routing Type",
-                y="Requests",
-                color="Routing Type",
-                template="plotly_dark"
-            )
-
-            fig.update_layout(
-                paper_bgcolor="#0b1120",
-                plot_bgcolor="#0b1120",
-                showlegend=False
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
-
-        else:
-            st.info("No routing data available.")
-
-    st.divider()
-
-    st.subheader("Recent Requests")
-
-    if total_requests:
+    if not history.empty:
 
         st.dataframe(
-            df[
-                [
-                    "id",
-                    "task_type",
-                    "model_used",
-                    "confidence",
-                    "escalated",
-                    "created_at"
-                ]
-            ].head(10),
+            history.head(10),
             use_container_width=True,
             hide_index=True
         )
 
     else:
-        st.info("Your recent requests will appear here.")
+
+        st.info(
+            "No requests available. "
+            "Go to AI Playground to start."
+        )
 
 
-# ==========================================
-# AI PLAYGROUND
-# ==========================================
+# ============================================================
+# 13. AI PLAYGROUND PAGE
+# ============================================================
 
 elif page == "AI Playground":
 
-    st.title("🧠 AI Task Playground")
+    st.title("AI Playground")
 
-    st.write(
-        "Submit your task. The intelligent router "
-        "will choose the appropriate AI model."
+    st.caption(
+        "Test intelligent model routing."
     )
 
-    task_type = st.selectbox(
-        "Select Task Type",
-        [
-            "Classification",
-            "Extraction",
-            "Summarisation",
-            "Q&A"
-        ]
-    )
+    question = st.text_area(
 
-    task_descriptions = {
-        "Classification": "Classify text into suitable categories.",
-        "Extraction": "Extract important entities and information.",
-        "Summarisation": "Generate a concise summary of text.",
-        "Q&A": "Answer questions accurately."
-    }
+        "Enter your prompt",
 
-    st.info(task_descriptions[task_type])
+        height=150,
 
-    user_input = st.text_area(
-        "Enter your input",
-        height=220,
-        placeholder="Enter your question or text here..."
+        placeholder=(
+            "Example: Explain RAG architecture "
+            "with a practical example."
+        )
+
     )
 
     if st.button(
-        "🚀 Run Intelligent Routing",
+        "Run Router",
+        type="primary",
         use_container_width=True
     ):
 
-        if not user_input.strip():
+        if not question.strip():
 
-            st.warning("Please enter some input.")
+            st.warning(
+                "Please enter a question."
+            )
 
         else:
 
             try:
 
                 with st.spinner(
-                    "AI Router is processing your request..."
+                    "Processing your request..."
                 ):
 
-                    result = process_task(
-                        task_type,
-                        user_input
+                    result = process_request(
+                        question
                     )
 
-                    # Save result to SQLite
-                    save_request(
-                        result,
-                        user_input
-                    )
+                    # Save to database.
+                    save_request(result)
 
-                st.success("Request completed successfully!")
+                    # Save current result.
+                    st.session_state.latest_result = result
 
-                st.subheader("AI Response")
-
-                st.markdown(result["answer"])
-
-                st.divider()
-
-                st.subheader("Routing Information")
-
-                c1, c2, c3 = st.columns(3)
-
-                c1.metric(
-                    "Selected Model",
-                    result["model_used"]
-                )
-
-                c2.metric(
-                    "Confidence",
-                    f"{result['confidence'] * 100:.1f}%"
-                )
-
-                c3.metric(
-                    "Escalation",
-                    "Yes" if result["escalated"] else "No"
-                )
-
-                if result["escalated"]:
-
-                    st.warning(
-                        "The request was escalated to the larger model."
-                    )
-
-                else:
-
-                    st.success(
-                        "The smaller model handled the request."
-                    )
-
-                st.write(
-                    "**Escalation reason:**",
-                    result["escalation_reason"] or "Not required"
-                )
-
-                st.write(
-                    "**Input tokens:**",
-                    result["input_tokens"]
-                )
-
-                st.write(
-                    "**Output tokens:**",
-                    result["output_tokens"]
-                )
-
-                st.write(
-                    "**Actual API cost:**",
-                    format_cost(result["actual_cost"])
-                )
-
-                st.write(
-                    "**Estimated savings:**",
-                    format_cost(result["savings"])
-                )
-
-                if not PRICING_CONFIGURED:
-                    st.caption(
-                        "Cost figures are placeholders until "
-                        "verified model pricing is configured."
-                    )
-
-                st.divider()
-
-                # N8N AUTOMATION
-
-                st.subheader("Automation Status")
-
-                webhook_status = send_to_n8n(
-                    result,
-                    user_input
-                )
-
-                if webhook_status == "Success":
-
-                    st.success(
-                        "n8n webhook triggered successfully."
-                    )
-
-                elif webhook_status == "Webhook not configured":
-
-                    st.info(
-                        "n8n webhook is not configured yet. "
-                        "You can connect it later."
-                    )
-
-                else:
-
-                    st.warning(
-                        f"n8n webhook issue: {webhook_status}"
+                    # Trigger n8n.
+                    st.session_state.n8n_status = (
+                        send_to_n8n(result)
                     )
 
             except Exception as error:
@@ -592,370 +994,437 @@ elif page == "AI Playground":
                     f"Request failed: {error}"
                 )
 
+    result = st.session_state.latest_result
 
-# ==========================================
-# COST ANALYTICS
-# ==========================================
+    if result:
 
-elif page == "Cost Analytics":
+        st.divider()
 
-    st.title("📊 Cost Analytics")
-
-    df = get_history_data()
-
-    if df.empty:
-
-        st.info("No requests available for analysis.")
-
-    else:
-
-        if not PRICING_CONFIGURED:
-
-            st.warning(
-                "Pricing is not configured. The current cost "
-                "values are placeholders and should not be "
-                "used to claim actual savings."
-            )
-
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric(
-            "Total Actual Cost",
-            format_cost(df["actual_cost"].sum())
+        st.subheader(
+            "Generated Answer"
         )
 
-        c2.metric(
-            "Estimated Baseline Cost",
-            format_cost(df["baseline_cost"].sum())
-        )
-
-        c3.metric(
-            "Estimated Savings",
-            format_cost(df["savings"].sum())
+        st.markdown(
+            result["answer"]
         )
 
         st.divider()
 
-        st.subheader("Actual Cost vs Estimated Baseline")
+        st.subheader(
+            "Routing Information"
+        )
 
-        if PRICING_CONFIGURED:
+        col1, col2, col3 = st.columns(3)
 
-            fig = px.bar(
-                df.sort_values("id"),
-                x="id",
-                y=["actual_cost", "baseline_cost"],
-                barmode="group",
-                template="plotly_dark",
-                labels={
-                    "id": "Request ID",
-                    "value": "Cost (USD)",
-                    "variable": "Cost Type"
-                }
-            )
+        col1.metric(
+            "Selected Model",
+            result["selected_model"]
+        )
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
+        col2.metric(
+            "Confidence",
+            f"{result['confidence'] * 100:.1f}%"
+        )
 
-            st.subheader("Cumulative Estimated Savings")
+        col3.metric(
+            "Escalation",
+            "Yes" if result["escalated"] else "No"
+        )
 
-            cumulative = df.sort_values("id").copy()
+        if result["escalated"]:
 
-            cumulative["cumulative_savings"] = (
-                cumulative["savings"].cumsum()
-            )
-
-            fig = px.line(
-                cumulative,
-                x="id",
-                y="cumulative_savings",
-                markers=True,
-                template="plotly_dark"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
+            st.warning(
+                "The request was escalated to "
+                "the larger model."
             )
 
         else:
 
-            st.info(
-                "Cost charts will become meaningful after "
-                "you configure verified Groq model pricing."
+            st.success(
+                "The smaller model handled the request."
             )
+
+        st.write(
+            "**Task Type:**",
+            result["task_type"]
+        )
+
+        st.write(
+            "**Escalation Reason:**",
+            result["escalation_reason"]
+        )
 
         st.divider()
 
-        st.subheader("Token Usage")
-
-        token_df = df[
-            ["id", "input_tokens", "output_tokens"]
-        ].copy()
-
-        fig = px.bar(
-            token_df,
-            x="id",
-            y=["input_tokens", "output_tokens"],
-            barmode="group",
-            template="plotly_dark"
+        st.subheader(
+            "Token Usage"
         )
 
-        st.plotly_chart(
-            fig,
-            use_container_width=True
+        col1, col2 = st.columns(2)
+
+        col1.metric(
+            "Input Tokens (all calls)",
+            result["input_tokens"]
         )
 
+        col2.metric(
+            "Output Tokens (all calls)",
+            result["output_tokens"]
+        )
 
-# ==========================================
-# REQUEST HISTORY
-# ==========================================
+        st.divider()
 
-elif page == "Request History":
+        st.subheader(
+            "Cost Analysis"
+        )
 
-    st.title("📜 Request History")
+        col1, col2, col3 = st.columns(3)
 
-    df = get_history_data()
+        col1.metric(
+            "Actual API Cost",
+            f"${result['actual_cost']:.8f}"
+        )
 
-    if df.empty:
+        col2.metric(
+            "Baseline Cost",
+            f"${result['baseline_cost']:.8f}"
+        )
 
-        st.info("No request history available.")
+        col3.metric(
+            "Estimated Savings",
+            f"${result['estimated_savings']:.8f}",
+            f"{result['savings_percentage']:.2f}%"
+        )
+
+        st.caption(
+            "Baseline assumes one large-model call "
+            "using the original request input and final "
+            "answer output token counts. Actual cost includes "
+            "every API call, including escalation."
+        )
+
+        st.divider()
+
+        st.subheader(
+            "Individual API Call Breakdown"
+        )
+
+        for index, call in enumerate(
+            result["api_calls"],
+            start=1
+        ):
+
+            call_cost = calculate_api_cost(
+
+                call["model"],
+
+                call["input_tokens"],
+
+                call["output_tokens"]
+
+            )
+
+            with st.expander(
+                f"API Call {index}: {call['model']}"
+            ):
+
+                st.write(
+                    "Input Tokens:",
+                    call["input_tokens"]
+                )
+
+                st.write(
+                    "Output Tokens:",
+                    call["output_tokens"]
+                )
+
+                st.write(
+                    "Total Tokens:",
+                    call["total_tokens"]
+                )
+
+                st.write(
+                    f"Actual Call Cost: "
+                    f"${call_cost['total_cost']:.8f}"
+                )
+
+        if st.session_state.n8n_status:
+
+            ok, message = (
+                st.session_state.n8n_status
+            )
+
+            if ok:
+
+                st.success(message)
+
+            else:
+
+                st.warning(message)
+
+
+# ============================================================
+# 14. COST ANALYTICS PAGE
+# ============================================================
+
+elif page == "Cost Analytics":
+
+    st.title(
+        "Cost Analytics"
+    )
+
+    history = get_history()
+
+    if history.empty:
+
+        st.info(
+            "No cost data available yet."
+        )
 
     else:
 
+        total_cost = history[
+            "actual_cost"
+        ].sum()
+
+        total_baseline = history[
+            "baseline_cost"
+        ].sum()
+
+        total_savings = history[
+            "estimated_savings"
+        ].sum()
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "Actual Spending",
+            f"${total_cost:.8f}"
+        )
+
+        col2.metric(
+            "Baseline Spending",
+            f"${total_baseline:.8f}"
+        )
+
+        col3.metric(
+            "Total Estimated Savings",
+            f"${total_savings:.8f}"
+        )
+
+        st.divider()
+
+        st.subheader(
+            "Actual Cost vs Baseline Cost"
+        )
+
+        chart_data = history[
+            ["actual_cost", "baseline_cost"]
+        ].iloc[::-1].copy()
+
+        chart_data.index = range(
+            1, len(chart_data) + 1
+        )
+
+        st.line_chart(chart_data)
+
+        st.subheader(
+            "Cost Per Request"
+        )
+
+        cost_chart = history[
+            ["actual_cost"]
+        ].iloc[::-1].copy()
+
+        cost_chart.index = range(
+            1, len(cost_chart) + 1
+        )
+
+        st.bar_chart(cost_chart)
+
+        st.subheader(
+            "Model Usage"
+        )
+
+        model_counts = history[
+            "selected_model"
+        ].value_counts()
+
+        st.bar_chart(model_counts)
+
+        st.subheader(
+            "Escalation Statistics"
+        )
+
         st.write(
-            f"Total stored requests: **{len(df)}**"
+            "Total Requests:",
+            len(history)
         )
 
-        search_text = st.text_input(
-            "Search requests",
-            placeholder="Search task, input, model or answer..."
+        st.write(
+            "Total Escalations:",
+            int(history["escalated"].sum())
         )
 
-        filtered_df = df.copy()
-
-        if search_text:
-
-            search_mask = (
-                filtered_df["user_input"]
-                .fillna("")
-                .str.contains(
-                    search_text,
-                    case=False,
-                    regex=False
-                )
-                |
-                filtered_df["answer"]
-                .fillna("")
-                .str.contains(
-                    search_text,
-                    case=False,
-                    regex=False
-                )
-                |
-                filtered_df["model_used"]
-                .fillna("")
-                .str.contains(
-                    search_text,
-                    case=False,
-                    regex=False
-                )
-            )
-
-            filtered_df = filtered_df[search_mask]
-
-        task_filter = st.selectbox(
-            "Filter by Task Type",
-            [
-                "All",
-                "Classification",
-                "Extraction",
-                "Summarisation",
-                "Q&A"
-            ]
+        escalation_rate = (
+            history["escalated"].mean() * 100
         )
 
-        if task_filter != "All":
+        st.write(
+            f"Escalation Rate: {escalation_rate:.2f}%"
+        )
 
-            filtered_df = filtered_df[
-                filtered_df["task_type"] == task_filter
-            ]
+
+# ============================================================
+# 15. REQUEST HISTORY PAGE
+# ============================================================
+
+elif page == "Request History":
+
+    st.title(
+        "Request History"
+    )
+
+    history = get_history()
+
+    if history.empty:
+
+        st.info(
+            "No request history available."
+        )
+
+    else:
 
         st.dataframe(
-            filtered_df,
+            history,
             use_container_width=True,
             hide_index=True
         )
 
-        csv = filtered_df.to_csv(index=False)
+        csv_data = history.to_csv(
+            index=False
+        ).encode("utf-8")
 
         st.download_button(
-            "⬇ Download CSV",
-            data=csv,
+
+            label="Download Request History CSV",
+
+            data=csv_data,
+
             file_name="router_history.csv",
+
             mime="text/csv"
+
         )
 
-        if not filtered_df.empty:
 
-            selected_id = st.selectbox(
-                "View request details",
-                filtered_df["id"].tolist()
-            )
-
-            selected_request = filtered_df[
-                filtered_df["id"] == selected_id
-            ].iloc[0]
-
-            with st.expander("Request Details"):
-
-                st.write(
-                    "**Task:**",
-                    selected_request["task_type"]
-                )
-
-                st.write(
-                    "**User Input:**",
-                    selected_request["user_input"]
-                )
-
-                st.write(
-                    "**Answer:**",
-                    selected_request["answer"]
-                )
-
-                st.write(
-                    "**Model:**",
-                    selected_request["model_used"]
-                )
-
-                st.write(
-                    "**Escalation Reason:**",
-                    selected_request["escalation_reason"]
-                )
-
-
-# ==========================================
-# SYSTEM ARCHITECTURE
-# ==========================================
+# ============================================================
+# 16. ARCHITECTURE PAGE
+# ============================================================
 
 elif page == "Architecture":
 
-    st.title("🏗️ System Architecture")
-
-    st.write(
-        "The system uses intelligent routing to select "
-        "between two Groq-hosted language models."
+    st.title(
+        "System Architecture"
     )
 
-    st.subheader("Routing Pipeline")
+    st.markdown("""
+    ## Cost-Aware Multi-Model Router
 
-    architecture_steps = [
-        ("1. User Request", "User submits a question or text."),
-        ("2. Streamlit UI", "Collects the task type and input."),
-        ("3. Complexity Detection", "Checks request complexity."),
-        ("4. Small Model", "Processes the first attempt."),
-        ("5. Confidence Evaluation", "Checks returned confidence and output format."),
-        ("6. Escalation", "Complex or low-confidence requests go to the larger model."),
-        ("7. Cost Calculation", "Calculates estimated token-based API costs."),
-        ("8. SQLite Database", "Stores requests and routing information."),
-        ("9. n8n Automation", "Receives webhook data for automated workflows.")
-    ]
+    ```text
+              USER REQUEST
+                   |
+                   v
+              STREAMLIT UI
+                   |
+                   v
+              TASK CLASSIFIER
+                   |
+                   v
+              SMALL MODEL
+              GPT-OSS 20B
+                   |
+                   v
+              CONFIDENCE CHECK
+                   |
+             +-----+-----+
+             |           |
+           PASS         FAIL
+             |           |
+             v           v
+          FINAL       LARGE MODEL
+          ANSWER      GPT-OSS 120B
+             |           |
+             |           v
+             |       FINAL ANSWER
+             |           |
+             +-----+-----+
+                   |
+                   v
+              COST CALCULATOR
+                   |
+                   v
+              SQLITE DATABASE
+                   |
+             +-----+------+
+             |            |
+             v            v
+          DASHBOARD      N8N
+          ANALYTICS      EMAIL
+    ```
 
-    for title, description in architecture_steps:
+    ### Main Components
 
-        with st.container(border=True):
-
-            st.markdown(f"**{title}**")
-
-            st.caption(description)
+    1. Streamlit - User interface.
+    2. Groq API - Model inference.
+    3. GPT-OSS 20B - Primary model.
+    4. GPT-OSS 120B - Escalation model.
+    5. Confidence checker - Heuristic routing score.
+    6. Cost calculator - Token-based cost tracking.
+    7. SQLite - Request history.
+    8. n8n - Email and automation workflow.
+    """)
 
     st.divider()
 
-    st.subheader("Model Responsibilities")
+    st.subheader(
+        "Model Pricing Configuration"
+    )
 
-    c1, c2 = st.columns(2)
+    pricing_data = []
 
-    with c1:
+    for model, pricing in MODEL_PRICING.items():
 
-        st.success("PRIMARY MODEL")
+        pricing_data.append({
 
-        st.markdown(f"### {SMALL_MODEL}")
+            "Model": model,
 
-        st.write(
-            "- Simple questions\n"
-            "- Basic classification\n"
-            "- Text extraction\n"
-            "- Short summaries\n"
-            "- Straightforward tasks"
-        )
+            "Input Price / 1M Tokens ($)": (
+                pricing["input"]
+            ),
 
-    with c2:
+            "Output Price / 1M Tokens ($)": (
+                pricing["output"]
+            )
 
-        st.info("ESCALATION MODEL")
+        })
 
-        st.markdown(f"### {LARGE_MODEL}")
-
-        st.write(
-            "- Complex reasoning\n"
-            "- Detailed analysis\n"
-            "- Multi-step tasks\n"
-            "- Difficult questions\n"
-            "- Low-confidence requests"
-        )
-
-    st.divider()
-
-    st.subheader("Technology Stack")
-
-    technologies = pd.DataFrame({
-        "Component": [
-            "Frontend",
-            "AI Provider",
-            "Models",
-            "Backend Logic",
-            "Database",
-            "Automation",
-            "Analytics"
-        ],
-        "Technology": [
-            "Streamlit",
-            "Groq API",
-            "GPT-OSS models",
-            "Python",
-            "SQLite",
-            "n8n",
-            "Pandas and Plotly"
-        ]
-    })
+    pricing_df = pd.DataFrame(
+        pricing_data
+    )
 
     st.dataframe(
-        technologies,
+        pricing_df,
         use_container_width=True,
         hide_index=True
     )
 
-    st.subheader("n8n Integration")
-
-    st.write(
-        "The application sends request results to an n8n "
-        "webhook when N8N_WEBHOOK_URL is configured."
-    )
-
-    if N8N_WEBHOOK_URL:
-
-        st.success("n8n webhook URL is configured.")
-
-    else:
-
-        st.warning(
-            "n8n webhook is not configured. "
-            "We will connect the automation workflow in a later step."
-        )
-
-    st.divider()
-
     st.caption(
-        "Cost-Aware Multi-Model Router | Capstone Project"
+        "Standard synchronous API pricing. "
+        "Verify current prices against your Groq account."
     )
+
+
+# ============================================================
+# END OF APPLICATION
+# ============================================================
